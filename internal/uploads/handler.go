@@ -87,7 +87,7 @@ func (handler *Handler) Upload(responseWriter http.ResponseWriter, request *http
 }
 
 func (handler *Handler) Download(responseWriter http.ResponseWriter, request *http.Request) {
-	_, ok := handler.requireAuth(responseWriter, request)
+	current, ok := handler.requireAuth(responseWriter, request)
 	if !ok {
 		return
 	}
@@ -101,7 +101,9 @@ func (handler *Handler) Download(responseWriter http.ResponseWriter, request *ht
 		handler.internalError(responseWriter, request, err)
 		return
 	}
-	if !found {
+	isOwner := found && file.UserID == current.User.ID
+	isPrivileged := current.User.Role == "support" || current.User.Role == "admin"
+	if !found || (!isOwner && !isPrivileged) {
 		handler.fileNotFound(responseWriter)
 		return
 	}
@@ -165,8 +167,15 @@ func (handler *Handler) readUpload(responseWriter http.ResponseWriter, request *
 		}
 		return nil, "", err
 	}
+	fileCount := 0
+	for _, fileHeaders := range request.MultipartForm.File {
+		fileCount += len(fileHeaders)
+	}
+	if fileCount != 1 {
+		return nil, "", errors.New("choose exactly one document upload")
+	}
 	files := request.MultipartForm.File["document"]
-	if len(files) == 0 {
+	if len(files) != 1 {
 		return nil, "", errors.New("missing document upload")
 	}
 	file, err := files[0].Open()

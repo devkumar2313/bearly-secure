@@ -3,17 +3,20 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/bootdotdev/learn-web-security/internal/httpx"
 	"github.com/bootdotdev/learn-web-security/internal/logging"
@@ -29,24 +32,83 @@ func applyMiddleware(handler http.Handler, middlewareChain ...middleware) http.H
 	return handler
 }
 
-func permissiveCORS(next http.Handler) http.Handler {
+type requestIDContextKeyType struct{}
+
+var requestIDContextKey = requestIDContextKeyType{}
+
+func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
-		if origin := request.Header.Get("Origin"); origin != "" {
-			responseWriter.Header().Set("Access-Control-Allow-Origin", origin)
-			responseWriter.Header().Set("Access-Control-Allow-Credentials", "true")
-			responseWriter.Header().Set("Vary", "Origin")
-		}
-		if request.Method == http.MethodOptions {
-			responseWriter.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			responseWriter.Header().Set("Access-Control-Allow-Headers", request.Header.Get("Access-Control-Request-Headers"))
-			responseWriter.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(responseWriter, request)
+		id := uuid.NewV4()
+		responseWriter.Header().Set("X-Request-ID", id.String())
+		ctx := context.WithValue(request.Context(), requestIDContextKey, id)
+		next.ServeHTTP(responseWriter, request.WithContext(ctx))
 	})
 }
 
-func cspNonce(next http.Handler) http.Handler {
+func RequestIDFromContext(ctx context.Context) uuid.UUID {
+	if id, ok := ctx.Value(requestIDContextKey).(uuid.UUID); ok {
+		return id
+	}
+	return uuid.UUID{}
+}
+
+func validateSource(appOrigin string, renderer *templates.Renderer) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+			if request.Method != http.MethodPost {
+				next.ServeHTTP(responseWriter, request)
+				return
+			}
+
+			forbidden := func() {
+				if err := httpx.RespondWithErrorPage(responseWriter, renderer, http.StatusForbidden, "Forbidden", "Your request could not be verified."); err != nil {
+					http.Error(responseWriter, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				}
+			}
+
+			origin := request.Header.Get("Origin")
+			if origin != "" {
+				if origin == appOrigin {
+					next.ServeHTTP(responseWriter, request)
+					return
+				}
+				forbidden()
+				return
+			}
+
+			if _, ok := request.Header["Origin"]; ok {
+				forbidden()
+				return
+			}
+
+			referer := request.Header.Get("Referer")
+			if referer == "" {
+				forbidden()
+				return
+			}
+
+			refererURL, err := url.Parse(referer)
+			if err != nil || refererURL.Scheme == "" || refererURL.Host == "" {
+				forbidden()
+				return
+			}
+
+			refererOrigin := refererURL.Scheme + "://" + refererURL.Host
+			if refererOrigin != appOrigin {
+				forbidden()
+				return
+			}
+
+			next.ServeHTTP(responseWriter, request)
+		})
+	}
+}
+
+func ValidateSource(appOrigin string, renderer *templates.Renderer) middleware {
+	return validateSource(appOrigin, renderer)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
 		nonceBytes := make([]byte, 16)
 		if _, err := rand.Read(nonceBytes); err != nil {
@@ -55,6 +117,31 @@ func cspNonce(next http.Handler) http.Handler {
 		}
 		nonce := base64.StdEncoding.EncodeToString(nonceBytes)
 		request = request.WithContext(httpx.WithCSPNonce(request.Context(), nonce))
+
+		scriptSrc := fmt.Sprintf("script-src 'self' 'nonce-%s'", nonce)
+		responseWriter.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'self'; %s; style-src 'self'; img-src 'self' data:; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'", scriptSrc))
+		responseWriter.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		responseWriter.Header().Set("X-Content-Type-Options", "nosniff")
+		responseWriter.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		responseWriter.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		responseWriter.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		responseWriter.Header().Set("Origin-Agent-Cluster", "?1")
+		responseWriter.Header().Set("X-DNS-Prefetch-Control", "off")
+		responseWriter.Header().Set("X-Download-Options", "noopen")
+		responseWriter.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
+		responseWriter.Header().Set("X-XSS-Protection", "0")
+
+		next.ServeHTTP(responseWriter, request)
+	})
+}
+
+func SecurityHeaders(next http.Handler) http.Handler {
+	return securityHeaders(next)
+}
+
+func withCORP(policy string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+		responseWriter.Header().Set("Cross-Origin-Resource-Policy", policy)
 		next.ServeHTTP(responseWriter, request)
 	})
 }
@@ -79,16 +166,42 @@ func recoverPanics(logger *logging.Logger, renderer *templates.Renderer) middlew
 	}
 }
 
-func LoadShedder(_ int, _ int) func(http.Handler) http.Handler {
+func LoadShedder(maxConcurrent, retryAfterSeconds int) func(http.Handler) http.Handler {
+	if maxConcurrent <= 0 || retryAfterSeconds <= 0 {
+		panic("maxConcurrent and retryAfterSeconds must be positive")
+	}
+	tokens := make(chan struct{}, maxConcurrent)
+	limitHeader := strconv.Itoa(maxConcurrent)
+	retryAfterHeader := strconv.Itoa(retryAfterSeconds)
+
 	return func(next http.Handler) http.Handler {
-		return next
+		return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+			responseWriter.Header().Set("X-In-Flight-Limit", limitHeader)
+			select {
+			case tokens <- struct{}{}:
+				defer func() { <-tokens }()
+				next.ServeHTTP(responseWriter, request)
+			default:
+				responseWriter.Header().Set("Retry-After", retryAfterHeader)
+				httpx.RespondWithJSON(responseWriter, http.StatusServiceUnavailable, map[string]string{
+					"error": "Server is busy. Try again shortly.",
+				})
+			}
+		})
 	}
 }
 
-func SearchThrottle(_ *templates.Renderer) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return next
-	}
+func SearchThrottle(renderer *templates.Renderer) func(http.Handler) http.Handler {
+	return fixedWindowRateLimiter(rateLimitOptions{
+		window:  time.Second,
+		maximum: 5,
+		key:     func(*http.Request) string { return "search" },
+		onLimit: func(responseWriter http.ResponseWriter, _ *http.Request, _ rateLimitState) {
+			if err := httpx.RespondWithErrorPage(responseWriter, renderer, http.StatusTooManyRequests, "Search Is Busy", "Try again shortly."); err != nil {
+				http.Error(responseWriter, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+			}
+		},
+	})
 }
 
 type rateLimitCounter struct {
@@ -197,9 +310,17 @@ func (limiter *fixedWindowLimiter) reject(responseWriter http.ResponseWriter, re
 }
 
 func fixedWindowRateLimiter(options rateLimitOptions) middleware {
-	validateRateLimitOptions(options)
+	limiter := newFixedWindowLimiter(options)
 	return func(next http.Handler) http.Handler {
-		return next
+		return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
+			state, limited := limiter.consume(request)
+			if limited {
+				limiter.reject(responseWriter, request, state)
+				return
+			}
+			setRateLimitHeaders(responseWriter, state)
+			next.ServeHTTP(responseWriter, request)
+		})
 	}
 }
 

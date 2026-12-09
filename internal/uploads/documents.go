@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"uuid"
 )
 
 type Keyring interface {
@@ -20,6 +22,10 @@ type StoredDocument struct {
 }
 
 func StoreDocument(contents []byte, uploadDirectory string, encryptionKeyring Keyring) (StoredDocument, bool, error) {
+	contentType, ext, ok := detectDocumentType(contents)
+	if !ok {
+		return StoredDocument{}, false, nil
+	}
 	storedContents, encrypted, err := encryptDocument(contents, encryptionKeyring)
 	if err != nil {
 		return StoredDocument{}, false, err
@@ -27,14 +33,15 @@ func StoreDocument(contents []byte, uploadDirectory string, encryptionKeyring Ke
 	if err := os.MkdirAll(uploadDirectory, 0o755); err != nil {
 		return StoredDocument{}, false, fmt.Errorf("create upload directory: %w", err)
 	}
-	storagePath := filepath.Join(uploadDirectory, "uploaded-document")
+	identifier := uuid.NewV4()
+	storagePath := filepath.Join(uploadDirectory, identifier.String()+ext)
 	if encrypted {
 		storagePath += ".enc"
 	}
 	if err := writeDocument(storagePath, storedContents, encrypted); err != nil {
 		return StoredDocument{}, false, err
 	}
-	return StoredDocument{ContentType: "application/octet-stream", StoragePath: storagePath}, true, nil
+	return StoredDocument{ContentType: contentType, StoragePath: storagePath}, true, nil
 }
 
 func detectDocumentType(contents []byte) (string, string, bool) {
@@ -53,12 +60,22 @@ func detectDocumentType(contents []byte) (string, string, bool) {
 	return "", "", false
 }
 
-func encryptDocument(contents []byte, _ Keyring) (string, bool, error) {
-	return string(contents), false, nil
+func encryptDocument(contents []byte, encryptionKeyring Keyring) (string, bool, error) {
+	if encryptionKeyring == nil {
+		return "", false, errors.New("data encryption requires a configured keyring")
+	}
+	serialized, err := encryptionKeyring.Encrypt(contents)
+	if err != nil {
+		return "", false, err
+	}
+	return serialized, true, nil
 }
 
-func decryptDocument(storedContents string, _ Keyring) ([]byte, error) {
-	return []byte(storedContents), nil
+func decryptDocument(storedContents string, encryptionKeyring Keyring) ([]byte, error) {
+	if encryptionKeyring == nil {
+		return nil, errors.New("data encryption requires a configured keyring")
+	}
+	return encryptionKeyring.Decrypt(storedContents)
 }
 
 func writeDocument(storagePath, storedContents string, encrypted bool) error {

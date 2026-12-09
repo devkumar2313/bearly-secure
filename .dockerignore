@@ -1,0 +1,7 @@
+.env*
+.git/
+tmp/
+*.log
+*.sqlite*
+data/bulk-tax-documents/
+data/uploads/

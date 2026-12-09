@@ -3,12 +3,29 @@ package logging
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 )
+
+var sensitiveKeys = map[string]struct{}{
+	"sessionId":          {},
+	"resetToken":         {},
+	"resetLink":          {},
+	"secret":             {},
+	"adminNotes":         {},
+	"storagePath":        {},
+	"email":              {},
+	"password":           {},
+	"mfaCode":            {},
+	"shippingName":       {},
+	"shippingAddress":    {},
+	"shippingCity":       {},
+	"shippingRegion":     {},
+	"shippingPostalCode": {},
+	"originalName":       {},
+}
 
 type Logger struct {
 	mutex sync.Mutex
@@ -36,7 +53,13 @@ func (logger *Logger) Event(eventName string, fields map[string]any) error {
 		"timestamp": logger.now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		"event":     eventName,
 	}
-	maps.Copy(record, fields)
+	for key, value := range fields {
+		if _, isSensitive := sensitiveKeys[key]; isSensitive {
+			record[key] = "[REDACTED]"
+		} else {
+			record[key] = value
+		}
+	}
 
 	logger.mutex.Lock()
 	defer logger.mutex.Unlock()

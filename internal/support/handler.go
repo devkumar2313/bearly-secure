@@ -229,8 +229,15 @@ func (handler *Handler) readArchive(responseWriter http.ResponseWriter, request 
 		}
 		return nil, fmt.Errorf("parse archive upload: %w", err)
 	}
+	fileCount := 0
+	for _, fileHeaders := range request.MultipartForm.File {
+		fileCount += len(fileHeaders)
+	}
+	if fileCount != 1 {
+		return nil, errors.New("choose exactly one archive upload")
+	}
 	files := request.MultipartForm.File["archive"]
-	if len(files) == 0 {
+	if len(files) != 1 {
 		return nil, errors.New("missing archive upload")
 	}
 	file, err := files[0].Open()

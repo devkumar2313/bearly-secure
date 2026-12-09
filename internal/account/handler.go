@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
+	"github.com/bootdotdev/learn-web-security/internal/auth/passwords"
 	"github.com/bootdotdev/learn-web-security/internal/accounts"
 	"github.com/bootdotdev/learn-web-security/internal/auth/mfa"
 	"github.com/bootdotdev/learn-web-security/internal/auth/sessions"
@@ -57,53 +57,80 @@ type totpBackupCodesView struct {
 }
 
 func (handler *Handler) Page(responseWriter http.ResponseWriter, request *http.Request) {
-	current, ok := handler.requireAuth(responseWriter, request)
-	if !ok {
-		return
-	}
-	if err := handler.renderPage(responseWriter, http.StatusOK, current, ""); err != nil {
-		handler.internalError(responseWriter, request, err)
-	}
+    current, ok := handler.requireAuth(responseWriter, request)
+    if !ok {
+        return
+    }
+
+    // --- CORRECTED LOG EVENT HERE ---
+    handler.logger.Event("account_accessed", map[string]any{
+        "userId":    current.User.ID,
+        "email":     current.User.Email,
+        "expiresAt": current.Session.ExpiresAt.Format(time.RFC3339),
+    })
+    // --------------------------------
+
+    if err := handler.renderPage(responseWriter, http.StatusOK, current, ""); err != nil {
+        handler.internalError(responseWriter, request, err)
+    }
 }
 
 func (handler *Handler) UpdateEmail(responseWriter http.ResponseWriter, request *http.Request) {
-	current, ok := handler.requireAuth(responseWriter, request)
-	if !ok || !handler.verifyCSRF(responseWriter, request, current.Session.CSRFToken) {
-		return
-	}
-	email, emailErr := httpx.FormValue(request, "email")
-	if emailErr != nil {
-		handler.errorPage(responseWriter, http.StatusBadRequest, "Invalid Request", "The submitted form is invalid.")
-		return
-	}
-	email = accounts.NormalizeEmail(email)
-	if email == "" {
-		if err := handler.renderPage(responseWriter, http.StatusBadRequest, current, "Email is required."); err != nil {
-			handler.internalError(responseWriter, request, err)
-		}
-		return
-	}
-	existingUser, found, err := handler.accountStore.FindUserByEmail(request.Context(), email)
-	if err != nil {
-		handler.internalError(responseWriter, request, err)
-		return
-	}
-	if found && existingUser.ID != current.User.ID {
-		if err := handler.renderPage(responseWriter, http.StatusConflict, current, "Email is already in use."); err != nil {
-			handler.internalError(responseWriter, request, err)
-		}
-		return
-	}
-	if err := handler.accountStore.UpdateEmail(request.Context(), current.User.ID, email); errors.Is(err, accounts.ErrEmailExists) {
-		if renderErr := handler.renderPage(responseWriter, http.StatusConflict, current, "Email is already in use."); renderErr != nil {
-			handler.internalError(responseWriter, request, renderErr)
-		}
-		return
-	} else if err != nil {
-		handler.internalError(responseWriter, request, err)
-		return
-	}
-	http.Redirect(responseWriter, request, "/account", http.StatusFound)
+    current, ok := handler.requireAuth(responseWriter, request)
+    if !ok || !handler.verifyCSRF(responseWriter, request, current.Session.CSRFToken) {
+        return
+    }
+    
+    email, emailErr := httpx.FormValue(request, "email")
+    if emailErr != nil {
+        handler.errorPage(responseWriter, http.StatusBadRequest, "Invalid Request", "The submitted form is invalid.")
+        return
+    }
+    
+   // --- 1. Read and verify current password ---
+currentPassword := request.FormValue("currentPassword")
+
+// Swap the arguments so the plaintext password comes first!
+match := passwords.Verify(currentPassword, current.User.PasswordHash)
+
+if !match {
+    if err := handler.renderPage(responseWriter, http.StatusForbidden, current, "Re-enter your current password to change your email."); err != nil {
+        handler.internalError(responseWriter, request, err)
+    }
+    return
+}
+// ------------------------------------------
+
+    email = accounts.NormalizeEmail(email)
+    if email == "" {
+        if err := handler.renderPage(responseWriter, http.StatusBadRequest, current, "Email is required."); err != nil {
+            handler.internalError(responseWriter, request, err)
+        }
+        return
+    }
+    
+    existingUser, found, err := handler.accountStore.FindUserByEmail(request.Context(), email)
+    if err != nil {
+        handler.internalError(responseWriter, request, err)
+        return
+    }
+    if found && existingUser.ID != current.User.ID {
+        if err := handler.renderPage(responseWriter, http.StatusConflict, current, "Email is already in use."); err != nil {
+            handler.internalError(responseWriter, request, err)
+        }
+        return
+    }
+    if err := handler.accountStore.UpdateEmail(request.Context(), current.User.ID, email); errors.Is(err, accounts.ErrEmailExists) {
+        if renderErr := handler.renderPage(responseWriter, http.StatusConflict, current, "Email is already in use."); renderErr != nil {
+            handler.internalError(responseWriter, request, renderErr)
+        }
+        return
+    } else if err != nil {
+        handler.internalError(responseWriter, request, err)
+        return
+    }
+    
+    http.Redirect(responseWriter, request, "/account", http.StatusFound)
 }
 
 func (handler *Handler) TOTPPage(responseWriter http.ResponseWriter, request *http.Request) {

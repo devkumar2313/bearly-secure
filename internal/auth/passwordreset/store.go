@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
+	"crypto/rand"
+    "crypto/sha256"
+    "encoding/hex"
 	"github.com/bootdotdev/learn-web-security/internal/database/dbgen"
 )
 
@@ -31,25 +33,37 @@ func NewStore(database *sql.DB) *Store {
 }
 
 func (store *Store) Create(ctx context.Context, userID int64) (Token, error) {
-	now := store.now().UTC()
-	value := fmt.Sprintf("reset-%d-%d", userID, now.UnixNano())
-	expiresAt := now.Add(tokenTTL)
-	if err := store.queries.CreatePasswordResetToken(ctx, dbgen.CreatePasswordResetTokenParams{
-		UserID:    userID,
-		TokenHash: hashToken(value),
-		ExpiresAt: formatTimestamp(expiresAt),
-	}); err != nil {
-		return Token{}, fmt.Errorf("create password reset token: %w", err)
-	}
-	token, found, err := store.Validate(ctx, value)
-	if err != nil {
-		return Token{}, err
-	}
-	if !found {
-		return Token{}, errors.New("created password reset token was not found")
-	}
-	token.Value = value
-	return token, nil
+    // 1. Generate 32 cryptographically random bytes
+    b := make([]byte, 32)
+    if _, err := rand.Read(b); err != nil {
+        return Token{}, fmt.Errorf("generate random token: %w", err)
+    }
+    
+    // Encode the random bytes as a hex string
+    value := hex.EncodeToString(b)
+    
+    now := store.now().UTC()
+    
+    // 2. Change reset tokens to expire after 15 minutes
+    expiresAt := now.Add(15 * time.Minute)
+    
+    if err := store.queries.CreatePasswordResetToken(ctx, dbgen.CreatePasswordResetTokenParams{
+        UserID:    userID,
+        TokenHash: hashToken(value), // This uses your updated hashToken function
+        ExpiresAt: formatTimestamp(expiresAt),
+    }); err != nil {
+        return Token{}, fmt.Errorf("create password reset token: %w", err)
+    }
+    
+    token, found, err := store.Validate(ctx, value)
+    if err != nil {
+        return Token{}, err
+    }
+    if !found {
+        return Token{}, errors.New("created password reset token was not found")
+    }
+    token.Value = value
+    return token, nil
 }
 
 func (store *Store) Validate(ctx context.Context, value string) (Token, bool, error) {
@@ -118,10 +132,10 @@ func (store *Store) ResetPassword(ctx context.Context, value, passwordHash strin
 	return true, nil
 }
 
-func hashToken(value string) string {
-	return value
+func hashToken(token string) string {
+    hash := sha256.Sum256([]byte(token))
+    return hex.EncodeToString(hash[:])
 }
-
 func formatTimestamp(timestamp time.Time) string {
 	return timestamp.UTC().Format("2006-01-02T15:04:05.000Z")
 }

@@ -128,8 +128,33 @@ func verifyAt(code, secret string, timestamp time.Time) bool {
 	return err == nil && valid
 }
 
-func (store *Store) VerifyAndConsume(ctx context.Context, userID int64, code, secret string) (bool, error) {
-	return verifyAt(code, secret, store.now()), nil
+func (store *Store) VerifyAndConsume(ctx context.Context, userID int64, secret string, code string) (bool, error) {
+    // 1. Capture the current time once
+    now := store.now()
+
+    if !verifyAt(secret, code, now) {
+        return false, nil
+    }
+
+    // 2. Compute the current 30-second time step
+    step := now.Unix() / totpPeriodSeconds
+
+    // 3. Atomically record the step for the user
+    result, err := store.queries.ConsumeTOTPStep(ctx, dbgen.ConsumeTOTPStepParams{
+        UserID:   userID,
+        TimeStep: &step, // Use TimeStep and pass it as a pointer!
+    })
+    if err != nil {
+        return false, err
+    }
+
+    // 4. Return true only when RowsAffected reports exactly 1 changed row
+    rowsAffected, err := result.RowsAffected()
+    if err != nil {
+        return false, err
+    }
+
+    return rowsAffected == 1, nil
 }
 
 func (store *Store) ConfirmEnrollment(ctx context.Context, userID int64) ([]string, error) {
@@ -278,11 +303,21 @@ func (store *Store) DeleteChallenge(ctx context.Context, token string) error {
 }
 
 func (store *Store) ConsumeBackupCode(ctx context.Context, userID int64, code string) (bool, error) {
-	var count int
-	if err := store.database.QueryRowContext(ctx, "SELECT COUNT(*) FROM totp_backup_codes WHERE user_id = ? AND code_hash = ?", userID, hashToken(code)).Scan(&count); err != nil {
-		return false, fmt.Errorf("find TOTP backup code: %w", err)
-	}
-	return count == 1, nil
+    result, err := store.queries.ConsumeTOTPBackupCode(ctx, dbgen.ConsumeTOTPBackupCodeParams{
+        UserID:   userID,
+        CodeHash: hashToken(code), // Hash the code just like the original function did!
+    })
+    if err != nil {
+        return false, err
+    }
+
+    rowsAffected, err := result.RowsAffected()
+    if err != nil {
+        return false, err
+    }
+
+    // Return true only if exactly 1 unused backup code was consumed
+    return rowsAffected == 1, nil
 }
 
 func (store *Store) CountRecentRecoveryFailures(ctx context.Context, email string) (int64, error) {
